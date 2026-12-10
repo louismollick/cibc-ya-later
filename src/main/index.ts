@@ -45,7 +45,7 @@ let quitting = false
 let blocker: number | null = null
 if (!app.requestSingleInstanceLock()) app.quit()
 else {
-  app.on('second-instance', () => showWindow())
+  app.on('second-instance', () => void showWindow())
   void app
     .whenReady()
     .then(start)
@@ -58,8 +58,10 @@ else {
       app.quit()
     })
 }
-function showWindow() {
+// The Dock icon is only visible while the window is; the tray is always there.
+async function showWindow() {
   if (quitting || !window || window.isDestroyed()) return
+  await app.dock?.show()
   window.show()
   window.focus()
 }
@@ -152,7 +154,7 @@ async function start() {
       Menu.buildFromTemplate([
         { label: trayStatus, enabled: false },
         syncItem,
-        { label: 'Open CIBC Ya Later', click: showWindow },
+        { label: 'Open CIBC Ya Later', click: () => void showWindow() },
         { type: 'separator' },
         { label: 'Quit', click: () => app.quit() },
       ]),
@@ -224,10 +226,12 @@ async function start() {
       window?.hide()
     }
   })
+  window.on('hide', () => app.dock?.hide())
   window.once('ready-to-show', () => {
-    if (!app.getLoginItemSettings().wasOpenedAtLogin) showWindow()
+    if (app.getLoginItemSettings().wasOpenedAtLogin) app.dock?.hide()
+    else void showWindow()
   })
-  app.on('activate', showWindow)
+  app.on('activate', () => void showWindow())
   const handle = (channel: string, fn: (...args: unknown[]) => unknown) =>
     ipcMain.handle(channel, (event, ...args: unknown[]) => {
       if (
