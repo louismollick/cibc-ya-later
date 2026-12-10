@@ -1,4 +1,4 @@
-import { chmodSync, mkdirSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import {
@@ -27,6 +27,7 @@ import { exportRelayShortcut } from './shortcut'
 import { Store } from './store'
 import { SyncService } from './sync'
 import { configureTailscale, tailscaleStatus } from './tailscale'
+import { autoUpdate } from './updater'
 import {
   codeSchema,
   credentialsSchema,
@@ -73,6 +74,12 @@ async function start() {
   const vault = new Vault(dataPath)
   const mfa = new MfaGate()
   const log = activityLog(join(dataPath, 'sync-log.txt'))
+  // Written right before an update restarts the app, so it comes back hidden
+  // like a login launch instead of popping its window open.
+  const updatedMarker = join(dataPath, 'relaunched-after-update')
+  const relaunchedAfterUpdate = existsSync(updatedMarker)
+  rmSync(updatedMarker, { force: true })
+  if (relaunchedAfterUpdate) log(`Updated to ${app.getVersion()}`)
   let hasCredentials = Boolean(await vault.credentials())
   let changingCredentials = false
   let tailscale = await tailscaleStatus()
@@ -228,7 +235,7 @@ async function start() {
   })
   window.on('hide', () => app.dock?.hide())
   window.once('ready-to-show', () => {
-    if (app.getLoginItemSettings().wasOpenedAtLogin) app.dock?.hide()
+    if (app.getLoginItemSettings().wasOpenedAtLogin || relaunchedAfterUpdate) app.dock?.hide()
     else void showWindow()
   })
   app.on('activate', () => void showWindow())
@@ -350,6 +357,23 @@ async function start() {
   // Check the schedule after startup and again after wake.
   const initial = setTimeout(tick, 30_000)
   powerMonitor.on('resume', tick)
+  // Only CI release builds set this. Builds from source never update themselves.
+  const stopUpdates =
+    app.isPackaged && import.meta.env.MAIN_VITE_AUTO_UPDATE === 'true'
+      ? autoUpdate({
+          // Never restart mid sign-in or sync (which includes waiting for the
+          // code relay), or while the window is open.
+          idle: () => !sync.busy && !mfa.active && !changingCredentials && !window?.isVisible(),
+          beforeInstall: () => {
+            writeFileSync(updatedMarker, '')
+            // The window refuses to close outside a quit, which would stall
+            // Squirrel's restart. Nothing is showing, so just drop it.
+            window?.destroy()
+            window = null
+          },
+          log,
+        })
+      : () => {}
   // Quit hides the window right away, gives an active sync up to 5 s to stop,
   // then exits even if cleanup is stuck (a pending Keychain prompt can't be
   // cancelled). Without the deadline, the app could sit half-quit in the menu bar.
@@ -361,6 +385,7 @@ async function start() {
     clearInterval(scheduler)
     clearInterval(tailscalePoll)
     clearTimeout(initial)
+    stopUpdates()
     mfa.cancel()
     api.closeAllConnections()
     mfaApi.closeAllConnections()

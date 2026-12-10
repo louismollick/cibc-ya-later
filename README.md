@@ -29,19 +29,20 @@ flowchart LR
 
 You need:
 
-- An Apple Silicon Mac with Node 24+ and [pnpm](https://pnpm.io)
+- An Apple Silicon Mac
 - Tailscale on the Mac, your iPhone, and the server running Sure or Actual, with [HTTPS certificates](https://tailscale.com/kb/1153/enabling-https) turned on
 
-**1. Build and install**
+**1. Install**
 
 ```sh
-git clone https://github.com/louismollick/cibc-ya-later.git
-cd cibc-ya-later
-pnpm install
-pnpm run browser:install
-pnpm run package
-cp -R "release/mac-arm64/CIBC Ya Later.app" /Applications/
+url=$(curl -s https://api.github.com/repos/louismollick/cibc-ya-later/releases/latest | grep -o 'https://[^"]*-mac\.zip' | head -1)
+curl -L "$url" -o /tmp/cibc-ya-later.zip
+rm -rf "/Applications/CIBC Ya Later.app"
+ditto -x -k /tmp/cibc-ya-later.zip /Applications
+open "/Applications/CIBC Ya Later.app"
 ```
+
+Quit the app first if you're replacing a copy you built yourself. Your data and Keychain entries stay. The app is signed but not notarized, so a copy downloaded in a browser is blocked by macOS. Downloading from the terminal avoids that. From then on it updates itself (see below).
 
 **2. Sign in.** Open the app and sign in with your CIBC card number and password. Leave **Download full transaction history** checked to import everything CIBC offers.
 
@@ -81,9 +82,21 @@ Remove any broad allow rules that would also cover these ports. The app never tu
 - **Data lags by a few days.** CIBC's exports leave out today and the previous two business days, and pending transactions aren't included.
 - **Your Mac needs to be awake** for scheduled syncs and for your budgeting app to fetch.
 - **Unexpected CIBC challenge?** Sign in once at cibc.com, then click **Sync**.
+- **Updates are automatic.** Every change merged to `main` is published as a [release](https://github.com/louismollick/cibc-ya-later/releases). The app checks every 30 minutes, downloads in the background, and restarts into the new version once no sync is running and its window is closed. It never restarts during a sign-in or while waiting for a code. If it can't restart, the update installs when you quit.
 - **Data location:** `~/Library/Application Support/CIBC Ya Later`. Credentials are in the macOS Keychain.
 - **What happened during a sync?** `sync-log.txt` in the data folder records each run's sign-in steps, whether the code came from your iPhone or was typed in, and every request the code relay received. It never contains your password or codes.
-- **Keychain prompts after rebuilding?** Builds are signed with your Apple Development certificate if you have one, so "Always Allow" sticks. Without one, every rebuild asks again.
+## Build from source
+
+```sh
+git clone https://github.com/louismollick/cibc-ya-later.git
+cd cibc-ya-later
+pnpm install
+pnpm run browser:install
+pnpm run package
+cp -R "release/mac-arm64/CIBC Ya Later.app" /Applications/
+```
+
+Needs Node 24+ and [pnpm](https://pnpm.io). Builds from source never update themselves; only release builds made by CI do. They're signed with your Apple Development certificate if you have one, so the Keychain's "Always Allow" sticks. Without one, every rebuild asks again.
 
 ## Development
 

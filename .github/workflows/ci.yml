@@ -1,0 +1,102 @@
+# Checks every PR. Every push to main also builds, signs, smoke tests and
+# publishes a GitHub Release, which installed copies update themselves from.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+# Runs on the same branch queue in push order, so an older build can never
+# publish after a newer one. A newer push replaces one still waiting.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm check
+      - run: pnpm typecheck
+      - run: pnpm browser:install
+      - run: pnpm test
+
+  release:
+    needs: check
+    # A manual run from another branch must not ship it to installed apps.
+    if: github.ref == 'refs/heads/main'
+    runs-on: macos-latest
+    permissions:
+      contents: write
+    env:
+      # Strictly above the 0.1.0 that was installed before releases existed.
+      VERSION: 0.1.${{ github.run_number }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm browser:install
+      # Squirrel.Mac only installs an update signed like the running app, so
+      # this must be the certificate the installed copy was signed with.
+      # Imported here because electron-builder 26's own CSC_LINK import fails
+      # to unlock its keychain on the runner.
+      - name: Import signing certificate
+        env:
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+        run: |
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          password="$(openssl rand -base64 24)"
+          echo "$CSC_LINK" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security import "$RUNNER_TEMP/cert.p12" -k "$keychain" -P "$CSC_KEY_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain"
+          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+          rm "$RUNNER_TEMP/cert.p12"
+          curl -fsSL -o "$RUNNER_TEMP/wwdr.cer" https://www.apple.com/certificateauthority/AppleWWDRCAG3.cer
+          security import "$RUNNER_TEMP/wwdr.cer" -k "$keychain" || true
+      # Without notarization credentials electron-builder skips notarizing.
+      - name: Build and sign
+        env:
+          MAIN_VITE_AUTO_UPDATE: 'true'
+        run: pnpm release -c.forceCodeSigning=true -c.extraMetadata.version="$VERSION"
+      # A build that can't launch could never fetch its own fix, so check the
+      # exact zip that gets published.
+      - name: Verify and smoke test the zip
+        env:
+          CIBC_APP_EXECUTABLE: ${{ runner.temp }}/smoke/CIBC Ya Later.app/Contents/MacOS/CIBC Ya Later
+          CIBC_SMOKE_WITHOUT_TAILSCALE: '1'
+        run: |
+          grep -q checkForUpdates out/main/index.js
+          ditto -x -k "release/cibc-ya-later-$VERSION-arm64-mac.zip" "$RUNNER_TEMP/smoke"
+          app="$RUNNER_TEMP/smoke/CIBC Ya Later.app"
+          codesign --verify --deep --strict "$app"
+          codesign -dvv "$app" 2>&1 | grep '^Authority=Apple Development:'
+          pnpm smoke
+      - name: Publish
+        run: |
+          gh release create "v$VERSION" \
+            "release/cibc-ya-later-$VERSION-arm64-mac.zip" \
+            "release/cibc-ya-later-$VERSION-arm64-mac.zip.blockmap" \
+            release/latest-mac.yml \
+            --target "$GITHUB_SHA" --title "$VERSION" --notes "Built from $GITHUB_SHA." --latest
+      - name: Keep only the newest 5 releases
+        run: |
+          gh release list --limit 100 --json tagName --jq '.[5:][].tagName' |
+            while read -r tag; do gh release delete "$tag" --cleanup-tag --yes; done

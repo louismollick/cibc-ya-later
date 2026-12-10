@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict'
 import { _electron as electron } from 'playwright'
 
+// CI release builds run this on a runner without Tailscale. There, the checks
+// that need Tailscale Serve (app claim and revoke) are skipped.
+const withoutTailscale = process.env.CIBC_SMOKE_WITHOUT_TAILSCALE === '1'
 const env = { ...process.env }
 delete env.ELECTRON_RUN_AS_NODE
 const desktop = await electron.launch({
@@ -22,7 +25,7 @@ try {
   await page.waitForFunction(() => Boolean(window.cibc))
   const initial = await page.evaluate(() => window.cibc.state())
   assert.equal(initial.api.running, true)
-  assert.ok(initial.simplefinUrl)
+  if (!withoutTailscale) assert.ok(initial.simplefinUrl)
   assert.equal(await page.evaluate(() => typeof window.require), 'undefined')
   const encryption = await desktop.evaluate(async ({ safeStorage }) => {
     const encrypted = await safeStorage.encryptStringAsync('isolated encryption test')
@@ -70,28 +73,30 @@ try {
     await page.evaluate((settings) => window.cibc.saveSettings(settings), initial.settings)
   }
   const local = 'http://127.0.0.1:3610'
-  assert.equal((await fetch(`${initial.simplefinUrl}/info`)).status, 200)
-  const token = await page.evaluate(() => window.cibc.connectApp('Temporary smoke test'))
-  const claim = new URL(Buffer.from(token, 'base64').toString())
-  const claimed = await fetch(`${local}${claim.pathname}`, { method: 'POST' })
-  assert.equal(claimed.status, 200)
-  const access = new URL(await claimed.text())
-  clientId = access.username
-  assert.equal((await fetch(`${local}${claim.pathname}`, { method: 'POST' })).status, 403)
-  const authorization = `Basic ${Buffer.from(`${access.username}:${access.password}`).toString('base64')}`
-  const response = await fetch(`${local}/simplefin/accounts?balances-only=1`, {
-    headers: { authorization },
-  })
-  assert.equal(response.status, initial.accounts.length ? 200 : 503)
-  const result = await response.json()
-  assert.equal(result.accounts.length, initial.accounts.length)
-  assert.ok(result.accounts.every((a) => !('transactions' in a)))
-  await page.evaluate((id) => window.cibc.revokeApp(id), clientId)
-  clientId = undefined
-  assert.equal(
-    (await fetch(`${local}/simplefin/accounts`, { headers: { authorization } })).status,
-    403,
-  )
+  if (!withoutTailscale) {
+    assert.equal((await fetch(`${initial.simplefinUrl}/info`)).status, 200)
+    const token = await page.evaluate(() => window.cibc.connectApp('Temporary smoke test'))
+    const claim = new URL(Buffer.from(token, 'base64').toString())
+    const claimed = await fetch(`${local}${claim.pathname}`, { method: 'POST' })
+    assert.equal(claimed.status, 200)
+    const access = new URL(await claimed.text())
+    clientId = access.username
+    assert.equal((await fetch(`${local}${claim.pathname}`, { method: 'POST' })).status, 403)
+    const authorization = `Basic ${Buffer.from(`${access.username}:${access.password}`).toString('base64')}`
+    const response = await fetch(`${local}/simplefin/accounts?balances-only=1`, {
+      headers: { authorization },
+    })
+    assert.equal(response.status, initial.accounts.length ? 200 : 503)
+    const result = await response.json()
+    assert.equal(result.accounts.length, initial.accounts.length)
+    assert.ok(result.accounts.every((a) => !('transactions' in a)))
+    await page.evaluate((id) => window.cibc.revokeApp(id), clientId)
+    clientId = undefined
+    assert.equal(
+      (await fetch(`${local}/simplefin/accounts`, { headers: { authorization } })).status,
+      403,
+    )
+  }
   await page.screenshot({ path: '/tmp/cibc-ya-later.png' })
   await desktop.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]?.close())
   assert.equal(
@@ -104,8 +109,8 @@ try {
       desktopBridge: 'passed',
       keychainEncryption: 'passed',
       scheduleUI: 'passed',
-      privateHTTPS: 'passed',
-      claimAndRevoke: 'passed',
+      privateHTTPS: withoutTailscale ? 'skipped' : 'passed',
+      claimAndRevoke: withoutTailscale ? 'skipped' : 'passed',
       closeWindowKeepsAPI: 'passed',
       cachedAccounts: initial.accounts.length,
     }),
